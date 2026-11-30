@@ -100,3 +100,10 @@ async def test_id_outside_window(mapper):
     assert await mapper.id_outside_window(USER, SESSION, window=2) == 3, "最新 2 条之外最新的是第 3 条"
     assert await mapper.id_outside_window(USER, SESSION, window=5) == 0, "全都在窗口里"
     assert await mapper.id_outside_window(USER, 999, window=2) == 0
+
+
+async def test_after_id_bounds_list_from_below(mapper):
+    """缓冲区 = 要点覆盖到的 id 之后的原文"""
+    await _add(mapper, 5)
+    assert [r["user_text"] for r in await mapper.list_records(USER, SESSION, limit=10, after_id=3)] == \
+        ["问题3", "问题4"]
