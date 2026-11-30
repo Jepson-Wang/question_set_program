@@ -139,9 +139,35 @@ async def test_fill_does_not_overwrite_existing_window(stm, redis_test_client):
     assert await redis_test_client.llen(key) == 1
 
 
-async def test_limit_is_capped_at_window(stm):
+async def test_default_limit_is_one_window(stm):
     await _talk(stm, WINDOW + 2)
-    assert len(await stm.get_latest_memories(USER, SESSION, limit=100)) == WINDOW
+    assert len(await stm.get_latest_memories(USER, SESSION)) == WINDOW
+
+
+async def test_reading_beyond_window_goes_to_db_without_touching_cache(stm, redis_test_client):
+    """query_memory_tool 查更早的历史：缓存里没有，直接查库；缓存仍然只放一个窗口"""
+    await _talk(stm, WINDOW + 2)
+    await stm.get_latest_memories(USER, SESSION)                  # 缓存变热
+    before = await _cached(redis_test_client)
+
+    got = await stm.get_latest_memories(USER, SESSION, limit=WINDOW + 2)
+    assert _questions(got) == [f"问题{i}" for i in range(WINDOW + 1, -1, -1)]
+    assert await _cached(redis_test_client) == before
+
+
+async def test_read_limit_has_upper_bound(stm):
+    from backend.agents.memory.short_term_memory import MAX_READ_LIMIT
+    await _talk(stm, MAX_READ_LIMIT + 2)
+    assert len(await stm.get_latest_memories(USER, SESSION, limit=1000)) == MAX_READ_LIMIT
+
+
+def test_every_production_instance_shares_one_window():
+    """两个实例共用一个 Redis key：窗口大小不一致时，一边回填的会被另一边截断"""
+    from backend.agents.memory.short_term_memory import CACHE_WINDOW
+    from backend.api.user_api import agent_api
+    assert CACHE_WINDOW == 3
+    assert agent_api.short_term_memory.max_memory_size == CACHE_WINDOW
+    assert ShortTermMemory().max_memory_size == CACHE_WINDOW
 
 
 async def test_new_session_is_empty(stm):

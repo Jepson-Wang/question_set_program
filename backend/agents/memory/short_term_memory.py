@@ -13,7 +13,7 @@
 
 读路径（读穿透）：
 1. LRANGE 命中就返回。Redis 的 LIST 删空即消失，所以「空」只可能是未命中
-2. 未命中或 Redis 出错：从 MySQL 取最近 max_memory_size 条，
+2. 未命中或 Redis 出错：从 MySQL 取最近一个窗口（CACHE_WINDOW 条），
    Redis 正常就整窗回填（key 仍不存在才填，防止覆盖别人刚填好的窗口）
 
 一致性边界：同一会话的请求由 core/session_lock 串行化，单进程内
@@ -22,7 +22,7 @@
 
 存储结构：
 - MySQL memory_record                   全部原文，只增不改
-- Redis stm:v2:{user_id}:{session_id}   LIST 缓存，index 0 为最新，长度上限 max_memory_size
+- Redis stm:v2:{user_id}:{session_id}   LIST 缓存，index 0 为最新，只存最近 CACHE_WINDOW 轮
 
 key 带 v2 是为了和旧版的 stm:{user_id}:{session_id} 区分开：旧 key 里是从没落过库的数据，
 启动时由 migrate_legacy 迁进 MySQL 后删除；用 stm:[0-9]* 能精确扫到它们，扫不到新 key。
@@ -40,6 +40,15 @@ from backend.utils.redis_client import get_redis_client
 logger = get_logger(__name__)
 
 DEFAULT_TTL = 86400
+
+# Redis 只缓存最近这么多轮：正好是每次请求注入 prompt 的轮数，热路径上的读全部命中缓存。
+# 进程里有不止一个 ShortTermMemory 实例共用同一个 key（agent_api 一个，get_short_term_memory 一个），
+# 窗口大小必须一致，否则一边回填 10 条、另一边追加时截成 3 条，缓存内容取决于谁最后写
+CACHE_WINDOW = 3
+
+# 一次最多读多少轮。超出缓存窗口的读（query_memory_tool 查更早的历史）直接查 MySQL，
+# 不回填缓存；上限防止模型传一个很大的 limit 把整段会话都拉出来
+MAX_READ_LIMIT = 10
 
 # key 存在才追加：不存在说明缓存已失效，等下一次读整窗回填，绝不能凭一条数据新建一个残缺窗口。
 # 三步写都在 key 已存在、参数合法的前提下执行，正常情况下不会中途出错。
@@ -118,13 +127,13 @@ def _decode(raw_items: List[str]) -> List[Dict[str, Any]]:
 class ShortTermMemory:
     def __init__(
             self,
-            max_memory_size: int = 10,
+            max_memory_size: int = CACHE_WINDOW,
             ttl: int = DEFAULT_TTL,
             memory_mapper=None,
     ):
         """
         Args:
-            max_memory_size: 缓存窗口的条数，也是一次读取的上限
+            max_memory_size: 缓存窗口的条数。生产代码不要传，用 CACHE_WINDOW；测试用小窗口
             ttl: 缓存窗口的过期时间（秒）。过期只是缓存失效，数据还在 MySQL
             memory_mapper: 不传就用进程内单例 get_memory_mapper()
         """
@@ -190,12 +199,21 @@ class ShortTermMemory:
             # Redis 整个挂了时删也删不掉；恢复后这个 key 可能是旧的，最迟 TTL 到期自愈
             logger.error("删除短期记忆缓存失败，最迟 TTL 到期后自愈: %s", e)
 
-    async def get_latest_memories(self, user_id: int, session_id: int, limit: int = 5) -> List[Dict[str, Any]]:
+    async def get_latest_memories(self, user_id: int, session_id: int,
+                                  limit: Optional[int] = None) -> List[Dict[str, Any]]:
         """
-        获取最新 N 条记忆，从新到旧。N 不超过 max_memory_size：缓存只存这么多，
-        再多就该去查会话要点或原文表，而不是让每次读都打到 MySQL。
+        获取最新 N 条记忆，从新到旧。不传 limit 就是一个缓存窗口。
+
+        N 不超过窗口时走缓存（每次请求的热路径）；超过窗口说明是在查更早的历史
+        （query_memory_tool），缓存里本来就没有，直接查 MySQL，最多 MAX_READ_LIMIT 条。
+        这种读不回填：回填的永远是一个窗口，多读的部分放进缓存也会被下一次追加截掉。
         """
-        limit = max(1, min(limit, self.max_memory_size))
+        if limit is None:
+            limit = self.max_memory_size
+        limit = max(1, min(limit, MAX_READ_LIMIT))
+        if limit > self.max_memory_size:
+            return await self._read_db(user_id, session_id, limit)
+
         key = self.key(user_id, session_id)
 
         redis_ok = True
@@ -220,6 +238,14 @@ class ShortTermMemory:
             except RedisError as e:
                 logger.error("回填短期记忆缓存失败: %s", e)
         return _decode(window[:limit])
+
+    async def _read_db(self, user_id: int, session_id: int, limit: int) -> List[Dict[str, Any]]:
+        try:
+            records = await self.mapper.list_records(user_id, session_id, limit)
+        except Exception as e:
+            logger.error("从 MySQL 读取短期记忆失败: %s", e, exc_info=True)
+            return []
+        return _decode([_encode_record(r) for r in reversed(records)])
 
     # ---------------- 旧版数据迁移 ----------------
 

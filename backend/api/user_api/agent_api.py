@@ -5,7 +5,7 @@ import json
 
 from backend.agents.memory.long_term_memory import LongTermMemory
 from backend.agents.memory.memory_manager import MemoryManager
-from backend.agents.memory.short_term_memory import ShortTermMemory, MemoryUnit
+from backend.agents.memory.short_term_memory import CACHE_WINDOW, ShortTermMemory, MemoryUnit
 from backend.core.session_lock import session_locks
 from backend.dao.memory_mapper import MemoryMapper
 from backend.dao.user_profile_mapper import UserProfileMapper
@@ -30,7 +30,8 @@ agent_router = APIRouter(prefix="/agent", tags=["agent"])
 # 对记忆模块的各个类进行实例化
 user_profile_mapper = UserProfileMapper(AsyncSessionLocal)
 memory_mapper = MemoryMapper(AsyncSessionLocal)
-short_term_memory = ShortTermMemory(max_memory_size=10, memory_mapper=memory_mapper)
+# 窗口大小用默认的 CACHE_WINDOW，和 get_short_term_memory() 的实例一致：两者共用同一个 Redis key
+short_term_memory = ShortTermMemory(memory_mapper=memory_mapper)
 long_term_memory = LongTermMemory(user_profile_mapper, short_term_memory)
 memory_manager = MemoryManager(long_term_memory, short_term_memory, memory_mapper)
 
@@ -45,7 +46,8 @@ def _format_memory_context(short_memories: list, session_digest: str = "") -> st
         lines.append("【本次会话要点】")
         lines.append(session_digest)
 
-    recent = short_memories[:3]
+    # 注入的轮数就是 Redis 缓存的窗口大小：每次请求读的都正好是缓存里有的，不会穿透到 MySQL
+    recent = short_memories[:CACHE_WINDOW]
     if recent:
         if lines:
             lines.append("")
