@@ -5,17 +5,16 @@ import logging
 import pytest
 
 import backend.agents.memory.memory_manager as mm
-from backend.agents.memory.memory_manager import DIGEST_EVERY, MemoryManager
+from backend.agents.memory.memory_manager import DIGEST_EVERY, KEEP_RAW_TURNS, MAX_BUFFER_TURNS, MemoryManager
 from backend.agents.memory.short_term_memory import MemoryUnit, ShortTermMemory
 
 USER, SESSION = 7, 7
-WINDOW = 2
+WINDOW = KEEP_RAW_TURNS   # 最新这几轮永远保留原文，不进摘要
 
 
 @pytest.fixture
-def manager(redis_test_client, sqlite_mapper, monkeypatch):
-    stm = ShortTermMemory(max_memory_size=WINDOW, memory_mapper=sqlite_mapper)
-    monkeypatch.setattr(stm, "_client", redis_test_client)
+def manager(sqlite_mapper, monkeypatch):
+    stm = ShortTermMemory(memory_mapper=sqlite_mapper)
 
     async def fake_digest(records):
         return f"摘要：共{len(records)}条"
@@ -48,8 +47,8 @@ async def test_every_turn_is_written_to_db(manager):
     assert (record["user_text"], record["model_text"]) == ("问题0", "回答0"), "存的是原文，不是摘要"
 
 
-async def test_no_digest_while_everything_is_in_window(manager):
-    """窗口里的原文本来就进 prompt，全在窗口里时没有要摘的东西"""
+async def test_no_digest_until_enough_records_outside_latest_turns(manager):
+    """最新几轮永远以原文进 prompt；它们之外还没攒够 DIGEST_EVERY 条时不调用大模型"""
     await _talk(manager, WINDOW + DIGEST_EVERY - 1)
     assert await manager.memory_mapper.get_digest(USER, SESSION) is None
 
@@ -66,7 +65,7 @@ async def test_digest_covers_only_records_outside_window(manager, monkeypatch):
 
     [records] = seen
     assert [r["user_text"] for r in records] == [f"问题{i}" for i in range(DIGEST_EVERY)], \
-        "窗口里最近两轮不该进摘要"
+        "最新几轮不该进摘要"
     digest = await manager.memory_mapper.get_digest(USER, SESSION)
     assert digest.covered_until_id == records[-1]["id"]
 
@@ -199,15 +198,68 @@ async def test_planner_digest_is_empty_for_new_session(manager):
     assert data["short_memory"] == []
 
 
-async def test_migrate_legacy_triggers_digest(manager, redis_test_client):
+async def test_migrate_legacy_triggers_digest(manager, redis_test_client, monkeypatch):
     """旧版窗口迁进来的记录也要能进摘要，不然它们只在库里躺着、模型永远看不到"""
     raws = [
         json.dumps(MemoryUnit(f"旧{i}", f"旧答{i}"), ensure_ascii=False)
         for i in range(WINDOW + DIGEST_EVERY)
     ]
+    monkeypatch.setattr(manager.short_term_memory, "_client", redis_test_client)
     await redis_test_client.rpush(ShortTermMemory.legacy_key(USER, SESSION), *reversed(raws))
 
     assert await manager.migrate_legacy() == WINDOW + DIGEST_EVERY
     await manager.shutdown(5)
     digest = await manager.memory_mapper.get_digest(USER, SESSION)
     assert digest is not None and digest.summary == f"摘要：共{DIGEST_EVERY}条"
+
+
+# ---------------- 摘要 + 缓冲区 ----------------
+
+class _NoProfile:
+    async def get_by_user_id(self, user_id):
+        return None
+
+
+async def _visible(manager) -> set[str]:
+    """模型这一轮能看到的：要点覆盖到的记录 + 缓冲区里的原文"""
+    data = await manager.get_memory_for_planner(USER, SESSION)
+    digest = await manager.memory_mapper.get_digest(USER, SESSION)
+    covered = digest.covered_until_id if digest else 0
+    summarised = {r["user_text"] for r in await _records(manager) if r["id"] <= covered}
+    buffered = {m["memory"]["user_memory"] for m in data["short_memory"]}
+    return summarised | buffered
+
+
+async def test_no_turn_falls_between_digest_and_buffer(manager):
+    """
+    旧做法是「要点 + 固定最近 3 轮」：要点每 5 条才重算，中间最多 4 轮两头都不在。
+    现在缓冲区从要点覆盖到的地方接着取，任何时候每一轮都能被看到。
+    """
+    manager.long_term_memory = _NoProfile()
+    for n in range(1, 3 * (KEEP_RAW_TURNS + DIGEST_EVERY)):
+        await _talk(manager, 1, start=n - 1)
+        assert await _visible(manager) == {f"问题{i}" for i in range(n)}, f"第 {n} 轮后有对话两头都不在"
+
+
+async def test_buffer_stays_within_bounds(manager):
+    manager.long_term_memory = _NoProfile()
+    sizes = []
+    for n in range(3 * (KEEP_RAW_TURNS + DIGEST_EVERY)):
+        await _talk(manager, 1, start=n)
+        sizes.append(len((await manager.get_memory_for_planner(USER, SESSION))["short_memory"]))
+    assert max(sizes) <= KEEP_RAW_TURNS + DIGEST_EVERY - 1, "摘要正常时缓冲区不超过 7 轮"
+    assert min(sizes[KEEP_RAW_TURNS + DIGEST_EVERY:]) == KEEP_RAW_TURNS, "重算完缩回最新几轮"
+
+
+async def test_buffer_is_capped_when_digest_keeps_failing(manager, monkeypatch):
+    """摘要一直失败时缓冲区不能无限变长，截取最新的 MAX_BUFFER_TURNS 轮"""
+    manager.long_term_memory = _NoProfile()
+
+    async def boom(records):
+        raise RuntimeError("摘要模型挂了")
+    monkeypatch.setattr(mm, "build_session_digest", boom)
+
+    await _talk(manager, MAX_BUFFER_TURNS + 5)
+    data = await manager.get_memory_for_planner(USER, SESSION)
+    assert [m["memory"]["user_memory"] for m in data["short_memory"]] == \
+        [f"问题{i}" for i in range(MAX_BUFFER_TURNS + 4, 4, -1)]
