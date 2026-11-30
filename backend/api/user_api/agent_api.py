@@ -29,9 +29,9 @@ agent_router = APIRouter(prefix="/agent", tags=["agent"])
 
 # 对记忆模块的各个类进行实例化
 user_profile_mapper = UserProfileMapper(AsyncSessionLocal)
-short_term_memory = ShortTermMemory(max_memory_size=10)
-long_term_memory = LongTermMemory(user_profile_mapper, short_term_memory)
 memory_mapper = MemoryMapper(AsyncSessionLocal)
+short_term_memory = ShortTermMemory(max_memory_size=10, memory_mapper=memory_mapper)
+long_term_memory = LongTermMemory(user_profile_mapper, short_term_memory)
 memory_manager = MemoryManager(long_term_memory, short_term_memory, memory_mapper)
 
 

@@ -18,7 +18,7 @@ python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
 
 The code uses absolute `backend.*` imports, so `cd backend && python -m uvicorn main:app` and `python main.py` both fail with `No module named 'backend'` unless the repo root is on `PYTHONPATH` (PyCharm adds it for you; a plain shell does not). `backend/.env` is loaded by absolute path, so the working directory does not matter for config.
 
-The startup hook (`core/hooks.py`) first checks the Redis version (see "Redis 8.0+" below), then auto-creates all MySQL tables, then replays any pending memory archive. It creates tables, not the database: `CREATE DATABASE` is on you.
+The startup hook (`core/hooks.py`) first checks the Redis version (see "Redis 8.0+" below), then auto-creates all MySQL tables, then migrates any legacy Redis-only short-term memory into MySQL (`migrate_legacy`). It creates tables, not the database: `CREATE DATABASE` is on you.
 
 `docs/` (plans, specs, reviews) is gitignored and kept local only. Never commit anything under it, and do not point code comments at files in it.
 
@@ -77,14 +77,16 @@ Three-tier architecture:
 
 | Tier | Storage | Contents | Lifecycle |
 |---|---|---|---|
-| Short-term | Redis LIST `stm:{user_id}:{session_id}` | Raw `{user_memory, model_memory}` pairs | 24h TTL, max 10 entries |
-| Archive | MySQL `memory_record` / `memory_digest` | Full dialogue text (append-only) + a per-session summary | Permanent |
+| Short-term | MySQL `memory_record` (source of truth) + Redis LIST `stm:v2:{user_id}:{session_id}` (cache of the last 10) | Raw `{user_memory, model_memory}` pairs, every turn | Rows permanent (append-only); cache 24h TTL |
+| Digest | MySQL `memory_digest` | A per-session summary of the records outside the cache window | Rebuilt from raw records |
 | Long-term | MySQL `user_profile` | Grade, subject, weak_points, preferences, notes | Persistent per user |
 | Candidates | Redis HASH `profile:candidates:{user_id}` | `{value, times}` per `field.sub_key` | Per-field TTL: 1 day, +12h per repeat |
 
-**Overflow flow**: `add_memory` pushes to the Redis LIST; when the window exceeds `max_memory_size`, a single Lua `EVAL` atomically moves the oldest entries into a pending queue. A background `asyncio.Task` writes each one into `memory_record` (deduplicated by a sha1 of the raw entry, so an archive retry cannot produce a second row), then acks it out of pending. Anything left in pending is redone by `drain_pending()` on the next startup.
+**Short-term write/read** (`short_term_memory.py`): every turn is INSERTed into `memory_record` first, then the Redis window is updated — never the other way round, and on a DB failure the cache is left untouched (the cache must never hold what the DB does not). The cache update is a Lua script that only appends **if the key exists**: appending to an expired key would create a 1-entry window that readers take for a full hit. If the append fails after the DB write, the key is deleted so the next read rebuilds it. Reads: `LRANGE` hit → return; miss or Redis error → load the last `max_memory_size` rows from MySQL and refill via a Lua script that only fills **if the key is still absent**. An empty LIST does not exist in Redis, so empty always means miss. Per-session request serialisation (`session_lock`) rules out the read-stale → write → refill-stale race within one process; it is not cross-process, so with several workers only the TTL bounds that staleness. `get_latest_memories` caps `limit` at the window size.
 
-**Session digest**: every `DIGEST_EVERY` (5) newly archived records, `_refresh_digest` rebuilds the session summary by calling `session_digest_agent` — **always over the raw records, never over the previous summary**, so the text cannot drift across successive compressions. A digest failure is logged and retried on the next batch; the raw records are already durable.
+**Legacy data**: the old design kept the window only in Redis (`stm:{uid}:{sid}` + `stm:pending:*`) and lost it on TTL expiry. `migrate_legacy()` scans `stm:[0-9]*` (matches old windows, not `stm:v2:*`) and `stm:pending:*` at startup, inserts the entries with their original timestamps, then deletes the old keys. Fingerprints are the same sha1 of the raw entry the old archive used, so re-running it is a no-op.
+
+**Session digest**: after each turn a background task checks whether `DIGEST_EVERY` (5) new records have accumulated **outside the cache window** (`id_outside_window` is the upper bound — the window's raw turns are already in the prompt). If so `_refresh_digest` rebuilds the session summary by calling `session_digest_agent` — **always over the raw records, never over the previous summary**, so the text cannot drift across successive compressions. At most one digest task runs per session (`_digesting`); a skipped trigger is picked up by the next turn. A digest failure is logged and retried on the next turn; the raw records are already durable.
 
 `MemoryManager.get_memory_for_planner()` returns `short_memory`, `long_memory` and `session_digest`. `_build_state` puts the digest plus the last 3 raw turns into `user_input`, and the long-term profile into the **system prompt** (`GraphState.profile_text`, formatted once per request by `format_profile`). The profile is background, not the current request — in `user_input` the model would read "函数=薄弱" as "the user is asking about functions". `weak_points` is rendered with its mastery level; `notes` is never injected and only comes back through `user_profile_query_tool`. A profile written during a request is not visible until the next request. `query_memory_tool` uses `get_latest_memories()` directly.
 
@@ -177,7 +179,7 @@ Exit code 2 means the judge is misconfigured, not that the ingest failed.
 - All I/O (DB, Redis, LLM calls) is **async throughout**. Keep new code async.
 - **Adding a new tool**: create a `BaseTool` subclass with an async `_arun` in `agents/tools/`, and add an instance to `TOOLS` in `agents/tools/__init__.py`. It is then in `TOOL_MAP` automatically.
 - **Adding a new Skill**: create `agents/skills/<name>/SKILL.md` with frontmatter. No registration and no restart needed.
-- **No read-modify-write against Redis from Python.** Short-term memory and the candidate pool both do their read + write inside one Lua script; follow that pattern.
+- **No read-modify-write against Redis from Python.** The short-term cache (append-if-exists, fill-if-absent) and the candidate pool both do their check + write inside one Lua script; follow that pattern.
 - **Blocking calls** go to the dedicated pool in `core/executors.py`, never `run_in_executor(None, ...)`.
 - **Tests**: Redis tests use db 15, MySQL lock tests use `TEST_SQL_DATABASE_URL` — it must point at a dedicated test database, never the dev one. Locally a missing service skips; CI sets `REQUIRE_REDIS=1` / `REQUIRE_MYSQL=1` (Redis 8.0, MySQL 8.4) so a missing service fails instead.
 - **Memory writes always use the original user text**, not the memory-augmented `user_input`, to prevent context pollution across sessions.

@@ -75,3 +75,28 @@ async def test_digest_is_created_then_updated(mapper):
     second = await mapper.get_digest(USER, SESSION)
     assert (second.summary, second.covered_until_id) == ("第二版摘要", 8)
     assert len(await mapper.list_records(USER, SESSION, limit=10)) == 0, "保存摘要不应影响原文"
+
+
+async def test_created_at_is_kept_when_given(mapper):
+    """迁移旧数据时传原始时间：不能把一批老对话都记成「迁移那一刻」"""
+    from datetime import datetime
+    when = datetime(2026, 11, 1, 10, 0, 0)
+    await mapper.add_record(USER, SESSION, "问题", "回答", "fp-time", created_at=when)
+    [row] = await mapper.list_records(USER, SESSION, limit=1)
+    assert row["created_at"] == when
+
+
+async def test_until_id_bounds_list_and_count(mapper):
+    """摘要只摘窗口之外：上界之后的记录既不计数，也不读出来"""
+    await _add(mapper, 5)
+    assert [r["user_text"] for r in await mapper.list_records(USER, SESSION, limit=10, until_id=3)] == \
+        ["问题0", "问题1", "问题2"]
+    pending, latest = await mapper.count_since(USER, SESSION, after_id=1, until_id=3)
+    assert (pending, latest) == (2, 5)
+
+
+async def test_id_outside_window(mapper):
+    await _add(mapper, 5)
+    assert await mapper.id_outside_window(USER, SESSION, window=2) == 3, "最新 2 条之外最新的是第 3 条"
+    assert await mapper.id_outside_window(USER, SESSION, window=5) == 0, "全都在窗口里"
+    assert await mapper.id_outside_window(USER, 999, window=2) == 0

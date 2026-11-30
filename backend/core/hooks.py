@@ -16,7 +16,7 @@ def _get_memory_manager():
 
 
 async def startup_event():
-    """应用启动：检查 Redis 版本 + 建表 + 补做上次未完成的记忆归档"""
+    """应用启动：检查 Redis 版本 + 建表 + 把旧版只存在 Redis 里的短期记忆迁进 MySQL"""
     # 不捕获异常：版本不够是配置错误，重启也好不了，必须让启动失败
     version = await ensure_redis_version(get_redis_client().client)
     logger.info("Redis 版本 %s", version)
@@ -27,20 +27,20 @@ async def startup_event():
     logger.info("数据库表创建完成")
 
     try:
-        recovered = await _get_memory_manager().drain_pending()
-        logger.info("记忆归档恢复完成，补做 %s 条", recovered)
+        migrated = await _get_memory_manager().migrate_legacy()
+        logger.info("旧版短期记忆迁移检查完成，迁入 %s 条", migrated)
     except Exception as e:
-        # 恢复失败不应阻止服务启动；条目留在 pending，下次再试
-        logger.error("记忆归档恢复失败：%s", e, exc_info=True)
+        # 迁移失败不应阻止服务启动；旧 key 原样保留，下次启动再试
+        logger.error("旧版短期记忆迁移失败：%s", e, exc_info=True)
 
 
 async def shutdown_event():
-    """应用关闭：先等在途归档做完，再释放线程池与连接"""
-    logger.info("应用关闭中，等待在途记忆归档...")
+    """应用关闭：先等在途的记忆后台任务（摘要重算）做完，再释放线程池与连接"""
+    logger.info("应用关闭中，等待在途记忆后台任务...")
     try:
         await _get_memory_manager().shutdown(timeout=10.0)
     except Exception as e:
-        logger.error("等待归档任务时出错：%s", e, exc_info=True)
+        logger.error("等待记忆后台任务时出错：%s", e, exc_info=True)
 
     logger.info("正在释放线程池与数据库连接...")
     shutdown_executors(wait=True)
