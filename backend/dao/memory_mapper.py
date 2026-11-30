@@ -1,10 +1,13 @@
 """
 对话记忆的数据访问层：原文表 memory_record、会话摘要表 memory_digest。
 
+memory_record 是短期记忆的唯一数据源：每一轮对话写完就落在这里，Redis 只是它最近一个窗口的缓存。
+
 返回的都是普通 dict 和 dataclass，不是 ORM 对象：会话一关，ORM 对象就处于游离状态，
 调用方再访问属性容易踩到 DetachedInstanceError。
 """
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import func, select
@@ -24,16 +27,23 @@ class MemoryMapper:
         self.session_factory = session_factory
 
     async def add_record(self, user_id: int, session_id: int, user_text: str,
-                         model_text: str, fingerprint: str) -> bool:
+                         model_text: str, fingerprint: str,
+                         created_at: Optional[datetime] = None) -> bool:
         """
-        写入一条对话原文。返回是否真的写入：fingerprint 已存在说明这条之前归档过，
-        返回 False（幂等，调用方照常 ack 即可）。
+        写入一条对话原文。返回是否真的写入：fingerprint 已存在说明这条之前写过，
+        返回 False（幂等，调用方当作成功即可）。
+
+        created_at 传这一轮对话发生的时间。不传就用数据库的当前时间——
+        迁移旧数据时必须传，否则一批老对话全会被记成「迁移那一刻」。
         """
         async with self.session_factory() as session:
-            session.add(MemoryRecord(
+            row = MemoryRecord(
                 user_id=user_id, session_id=session_id,
                 user_text=user_text, model_text=model_text, fingerprint=fingerprint,
-            ))
+            )
+            if created_at is not None:
+                row.created_at = created_at
+            session.add(row)
             try:
                 await session.commit()
                 return True
@@ -41,24 +51,54 @@ class MemoryMapper:
                 await session.rollback()
                 return False
 
-    async def list_records(self, user_id: int, session_id: int, limit: int) -> list[dict]:
-        """取这个会话最近 limit 条原文，按时间从旧到新返回（摘要要按时序读）"""
+    async def list_records(self, user_id: int, session_id: int, limit: int,
+                           until_id: Optional[int] = None) -> list[dict]:
+        """
+        取这个会话最近 limit 条原文，按时间从旧到新返回（摘要要按时序读）。
+        until_id 给了就只取 id <= until_id 的部分：摘要只摘短期窗口之外的记录。
+
+        走联合索引 (user_id, session_id, id)：等值条件用掉前两列，
+        ORDER BY id DESC LIMIT 直接在索引上倒序取，不需要 filesort。
+        """
+        async with self.session_factory() as session:
+            conds = [MemoryRecord.user_id == user_id, MemoryRecord.session_id == session_id]
+            if until_id is not None:
+                conds.append(MemoryRecord.id <= until_id)
+            stmt = select(MemoryRecord).where(*conds).order_by(MemoryRecord.id.desc()).limit(limit)
+            rows = (await session.execute(stmt)).scalars().all()
+        return [
+            {"id": r.id, "user_text": r.user_text, "model_text": r.model_text, "created_at": r.created_at}
+            for r in reversed(rows)
+        ]
+
+    async def id_outside_window(self, user_id: int, session_id: int, window: int) -> int:
+        """
+        最近 window 条之外、最新那条记录的 id；记录不足 window + 1 条时返回 0。
+        它就是摘要的上界：比它新的那些还在短期窗口里，原文已经进了 prompt，不必再摘。
+        """
         async with self.session_factory() as session:
             stmt = (
-                select(MemoryRecord)
+                select(MemoryRecord.id)
                 .where(MemoryRecord.user_id == user_id, MemoryRecord.session_id == session_id)
                 .order_by(MemoryRecord.id.desc())
-                .limit(limit)
+                .offset(window)
+                .limit(1)
             )
-            rows = (await session.execute(stmt)).scalars().all()
-        return [{"id": r.id, "user_text": r.user_text, "model_text": r.model_text} for r in reversed(rows)]
+            return (await session.execute(stmt)).scalar() or 0
 
-    async def count_since(self, user_id: int, session_id: int, after_id: int) -> tuple[int, int]:
-        """返回 (id 大于 after_id 的记录条数, 这个会话最大的记录 id)。用来判断该不该重算摘要"""
+    async def count_since(self, user_id: int, session_id: int, after_id: int,
+                          until_id: Optional[int] = None) -> tuple[int, int]:
+        """
+        返回 (after_id < id <= until_id 的记录条数, 这个会话最大的记录 id)。用来判断该不该重算摘要。
+        until_id 不给就不设上界。
+        """
         async with self.session_factory() as session:
             base = (MemoryRecord.user_id == user_id, MemoryRecord.session_id == session_id)
+            conds = [*base, MemoryRecord.id > after_id]
+            if until_id is not None:
+                conds.append(MemoryRecord.id <= until_id)
             pending = (await session.execute(
-                select(func.count()).select_from(MemoryRecord).where(*base, MemoryRecord.id > after_id)
+                select(func.count()).select_from(MemoryRecord).where(*conds)
             )).scalar_one()
             latest = (await session.execute(
                 select(func.max(MemoryRecord.id)).where(*base)
