@@ -1,31 +1,17 @@
 """
-短期会话记忆：MySQL 是唯一数据源，Redis 只缓存每个会话最近一个窗口。
+短期会话记忆：直接读写 MySQL 的 memory_record，不经过 Redis。
 
-为什么不再只放 Redis：旧实现只有被挤出窗口的条目才落库，窗口里的最后几轮
+为什么不再放 Redis：旧实现只有被挤出窗口的条目才落库，窗口里的最后几轮
 从来不进 MySQL。key 一过期（24h）或 Redis 被清空，这几轮就永久丢了，
 会话要点也覆盖不到它们。
 
-写路径（先库后缓存）：
-1. INSERT memory_record。失败就记日志返回，不碰缓存——缓存里不能出现库里没有的数据
-2. 缓存 key 存在才 LPUSH + LTRIM，不存在什么都不做。
-   key 过期后直接 LPUSH，缓存里只有 1 条、库里有 10 条，读的人会以为命中了一个完整窗口
-3. 更新缓存失败就尽量删掉 key，让下一次读回源重建，而不是一直读一个缺了最新一轮的窗口
+为什么也不在 MySQL 前面加一层 Redis 缓存：这份数据的读写比大约是 1:1
+（每个请求读一次最近几轮、写一次本轮），回源是一条走联合索引的 LIMIT 查询，
+毫秒级；缓存每写一次还要跟着维护一次，并带来双写一致性问题。
+读远多于写、回源又贵的数据才值得缓存，这里两条都不满足。
 
-读路径（读穿透）：
-1. LRANGE 命中就返回。Redis 的 LIST 删空即消失，所以「空」只可能是未命中
-2. 未命中或 Redis 出错：从 MySQL 取最近一个窗口（CACHE_WINDOW 条），
-   Redis 正常就整窗回填（key 仍不存在才填，防止覆盖别人刚填好的窗口）
-
-一致性边界：同一会话的请求由 core/session_lock 串行化，单进程内
-「读到旧快照 → 别人写入 → 把旧快照回填进缓存」这种交错不会发生。
-多 worker 部署时这把锁不跨进程，理论上存在这个窗口，只能靠 TTL 兜底。
-
-存储结构：
-- MySQL memory_record                   全部原文，只增不改
-- Redis stm:v2:{user_id}:{session_id}   LIST 缓存，index 0 为最新，只存最近 CACHE_WINDOW 轮
-
-key 带 v2 是为了和旧版的 stm:{user_id}:{session_id} 区分开：旧 key 里是从没落过库的数据，
-启动时由 migrate_legacy 迁进 MySQL 后删除；用 stm:[0-9]* 能精确扫到它们，扫不到新 key。
+旧版数据：stm:{user_id}:{session_id}（窗口）和 stm:pending:*（待归档）里是从没落过库的数据，
+启动时由 migrate_legacy 迁进 MySQL 后删除。这是 Redis 在这个模块里唯一的用途。
 """
 import hashlib
 import json
@@ -39,42 +25,8 @@ from backend.utils.redis_client import get_redis_client
 
 logger = get_logger(__name__)
 
-DEFAULT_TTL = 86400
-
-# Redis 只缓存最近这么多轮：正好是每次请求注入 prompt 的轮数，热路径上的读全部命中缓存。
-# 进程里有不止一个 ShortTermMemory 实例共用同一个 key（agent_api 一个，get_short_term_memory 一个），
-# 窗口大小必须一致，否则一边回填 10 条、另一边追加时截成 3 条，缓存内容取决于谁最后写
-CACHE_WINDOW = 3
-
-# 一次最多读多少轮。超出缓存窗口的读（query_memory_tool 查更早的历史）直接查 MySQL，
-# 不回填缓存；上限防止模型传一个很大的 limit 把整段会话都拉出来
+# 一次最多读多少轮：防止模型给 query_memory_tool 传一个很大的 limit 把整段会话都拉出来
 MAX_READ_LIMIT = 10
-
-# key 存在才追加：不存在说明缓存已失效，等下一次读整窗回填，绝不能凭一条数据新建一个残缺窗口。
-# 三步写都在 key 已存在、参数合法的前提下执行，正常情况下不会中途出错。
-_APPEND_IF_CACHED_LUA = """
-if redis.call('EXISTS', KEYS[1]) == 0 then
-  return 0
-end
-redis.call('LPUSH', KEYS[1], ARGV[1])
-redis.call('LTRIM', KEYS[1], 0, tonumber(ARGV[2]) - 1)
-redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
-return 1
-"""
-
-# key 不存在才回填：两个读者同时未命中时，后到的不会把先到的覆盖成一份更旧的快照。
-# ARGV[1] 是 TTL，ARGV[2..] 是窗口内容，从新到旧排列（与 LPUSH 维护的顺序一致，所以用 RPUSH）。
-_FILL_IF_ABSENT_LUA = """
-if redis.call('EXISTS', KEYS[1]) == 1 then
-  return 0
-end
-if #ARGV < 2 then
-  return 0
-end
-redis.call('RPUSH', KEYS[1], unpack(ARGV, 2))
-redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
-return 1
-"""
 
 _short_term_memory: Optional["ShortTermMemory"] = None
 
@@ -105,44 +57,24 @@ def _parse_time(value: Any) -> Optional[datetime]:
         return None
 
 
-def _encode_record(record: dict) -> str:
-    """把一行 memory_record 编成和 MemoryUnit 同样形状的 JSON，缓存里只有一种格式"""
+def _to_unit(record: dict) -> Dict[str, Any]:
+    """把一行 memory_record 转成和 MemoryUnit 同样的形状，调用方沿用原来的读法"""
     created_at = record.get("created_at")
-    return json.dumps({
+    return {
         "memory": {"user_memory": record["user_text"], "model_memory": record["model_text"]},
         "timestamp": created_at.isoformat() if isinstance(created_at, datetime) else "",
-    }, ensure_ascii=False)
-
-
-def _decode(raw_items: List[str]) -> List[Dict[str, Any]]:
-    result: List[Dict[str, Any]] = []
-    for item in raw_items:
-        try:
-            result.append(json.loads(item))
-        except json.JSONDecodeError:
-            logger.error("短期记忆反序列化失败，已跳过: %s", item[:100])
-    return result
+    }
 
 
 class ShortTermMemory:
-    def __init__(
-            self,
-            max_memory_size: int = CACHE_WINDOW,
-            ttl: int = DEFAULT_TTL,
-            memory_mapper=None,
-    ):
+    def __init__(self, memory_mapper=None):
         """
         Args:
-            max_memory_size: 缓存窗口的条数。生产代码不要传，用 CACHE_WINDOW；测试用小窗口
-            ttl: 缓存窗口的过期时间（秒）。过期只是缓存失效，数据还在 MySQL
             memory_mapper: 不传就用进程内单例 get_memory_mapper()
         """
-        self.max_memory_size = max_memory_size
-        self.ttl = ttl
-        self._client = get_redis_client().client
         self._mapper = memory_mapper
-        self._append_script = None
-        self._fill_script = None
+        # 只给旧版数据迁移用
+        self._client = get_redis_client().client
 
     @property
     def mapper(self):
@@ -151,25 +83,12 @@ class ShortTermMemory:
             self._mapper = get_memory_mapper()
         return self._mapper
 
-    @staticmethod
-    def key(user_id: int, session_id: int) -> str:
-        return f"stm:v2:{user_id}:{session_id}"
-
-    def _append(self):
-        if self._append_script is None:
-            self._append_script = self._client.register_script(_APPEND_IF_CACHED_LUA)
-        return self._append_script
-
-    def _fill(self):
-        if self._fill_script is None:
-            self._fill_script = self._client.register_script(_FILL_IF_ABSENT_LUA)
-        return self._fill_script
-
     async def add_memory(self, user_id: int, session_id: int, memory: MemoryUnit) -> bool:
         """
-        写入一轮对话：先落 MySQL，再更新缓存。
+        写入一轮对话。
 
-        :return: 是否已经落库。False 时缓存也没动，这一轮不会出现在任何读路径上
+        :return: 是否已经落库。失败只记日志、不抛出：这一轮的回答已经发给用户了，
+                 记忆写不进去不该让整个请求报错
         """
         raw = json.dumps(memory, ensure_ascii=False)
         unit = memory.get("memory", {})
@@ -179,73 +98,32 @@ class ShortTermMemory:
                 unit.get("user_memory", ""), unit.get("model_memory", ""),
                 _fingerprint(raw), created_at=_parse_time(memory.get("timestamp")),
             )
+            return True
         except Exception as e:
-            logger.error("短期记忆落库失败，本轮不写缓存: %s", e, exc_info=True)
+            logger.error("短期记忆落库失败: %s", e, exc_info=True)
             return False
 
-        key = self.key(user_id, session_id)
-        try:
-            await self._append()(keys=[key], args=[raw, self.max_memory_size, self.ttl])
-        except RedisError as e:
-            # 库里已经有这一轮，缓存却没追加上：留着它就会一直读到缺了最新一轮的窗口
-            logger.error("更新短期记忆缓存失败，尝试删除缓存: %s", e)
-            await self._invalidate(key)
-        return True
-
-    async def _invalidate(self, key: str) -> None:
-        try:
-            await self._client.delete(key)
-        except RedisError as e:
-            # Redis 整个挂了时删也删不掉；恢复后这个 key 可能是旧的，最迟 TTL 到期自愈
-            logger.error("删除短期记忆缓存失败，最迟 TTL 到期后自愈: %s", e)
-
-    async def get_latest_memories(self, user_id: int, session_id: int,
-                                  limit: Optional[int] = None) -> List[Dict[str, Any]]:
-        """
-        获取最新 N 条记忆，从新到旧。不传 limit 就是一个缓存窗口。
-
-        N 不超过窗口时走缓存（每次请求的热路径）；超过窗口说明是在查更早的历史
-        （query_memory_tool），缓存里本来就没有，直接查 MySQL，最多 MAX_READ_LIMIT 条。
-        这种读不回填：回填的永远是一个窗口，多读的部分放进缓存也会被下一次追加截掉。
-        """
-        if limit is None:
-            limit = self.max_memory_size
+    async def get_latest_memories(self, user_id: int, session_id: int, limit: int = 5) -> List[Dict[str, Any]]:
+        """获取最新 N 条记忆，从新到旧，最多 MAX_READ_LIMIT 条"""
         limit = max(1, min(limit, MAX_READ_LIMIT))
-        if limit > self.max_memory_size:
-            return await self._read_db(user_id, session_id, limit)
+        return await self._read(user_id, session_id, limit)
 
-        key = self.key(user_id, session_id)
+    async def get_since(self, user_id: int, session_id: int, after_id: int, limit: int) -> List[Dict[str, Any]]:
+        """
+        id 大于 after_id 的记忆，从新到旧，最多 limit 条。
+        after_id 传会话要点的 covered_until_id，取到的就是「要点还没覆盖到的原文」
+        """
+        return await self._read(user_id, session_id, limit, after_id=after_id)
 
-        redis_ok = True
+    async def _read(self, user_id: int, session_id: int, limit: int,
+                    after_id: Optional[int] = None) -> List[Dict[str, Any]]:
         try:
-            cached = await self._client.lrange(key, 0, limit - 1)
-            if cached:
-                return _decode(cached)
-        except RedisError as e:
-            redis_ok = False
-            logger.error("读取短期记忆缓存失败，降级查 MySQL: %s", e)
-
-        try:
-            records = await self.mapper.list_records(user_id, session_id, self.max_memory_size)
+            records = await self.mapper.list_records(user_id, session_id, limit, after_id=after_id)
         except Exception as e:
-            logger.error("从 MySQL 读取短期记忆失败: %s", e, exc_info=True)
+            # 读不到就当没有上下文继续答，不让记忆层的故障变成请求失败
+            logger.error("读取短期记忆失败: %s", e, exc_info=True)
             return []
-
-        window = [_encode_record(r) for r in reversed(records)]   # list_records 从旧到新，缓存从新到旧
-        if window and redis_ok:
-            try:
-                await self._fill()(keys=[key], args=[self.ttl, *window])
-            except RedisError as e:
-                logger.error("回填短期记忆缓存失败: %s", e)
-        return _decode(window[:limit])
-
-    async def _read_db(self, user_id: int, session_id: int, limit: int) -> List[Dict[str, Any]]:
-        try:
-            records = await self.mapper.list_records(user_id, session_id, limit)
-        except Exception as e:
-            logger.error("从 MySQL 读取短期记忆失败: %s", e, exc_info=True)
-            return []
-        return _decode([_encode_record(r) for r in reversed(records)])
+        return [_to_unit(r) for r in reversed(records)]   # list_records 从旧到新，这里从新到旧
 
     # ---------------- 旧版数据迁移 ----------------
 
@@ -259,7 +137,7 @@ class ShortTermMemory:
 
     async def _scan_legacy_sessions(self) -> set[tuple[int, int]]:
         sessions: set[tuple[int, int]] = set()
-        # stm:[0-9]* 只匹配旧窗口 stm:{uid}:{sid}，不会匹配 stm:v2:* 和 stm:pending:*
+        # stm:[0-9]* 只匹配旧窗口 stm:{uid}:{sid}，不会匹配 stm:pending:*
         for pattern, offset in (("stm:[0-9]*", 1), ("stm:pending:*", 2)):
             async for key in self._client.scan_iter(match=pattern, count=100):
                 parts = key.split(":")
