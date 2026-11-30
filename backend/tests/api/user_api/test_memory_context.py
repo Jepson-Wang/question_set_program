@@ -30,7 +30,12 @@ def test_only_digest():
     assert out == "【本次会话要点】\n学生偏好不要与原题雷同。"
 
 
-def test_at_most_three_rounds():
-    many = [_unit(f"问{i}", f"答{i}") for i in range(10)]
+def test_renders_whole_buffer_oldest_first():
+    """
+    缓冲区是「要点之后的全部原文」，这里不能再截成固定几轮，否则要点和原文之间会漏掉几轮。
+    条数上限（MAX_BUFFER_TURNS）在 MemoryManager 取数时就限定了。
+    """
+    many = [_unit(f"问{i}", f"答{i}") for i in range(8)]   # 从新到旧：问0 最新
     out = _format_memory_context(many)
-    assert "问3" not in out and "问2" in out, "只取最近 3 轮，避免每次请求都把整段历史塞进去"
+    assert all(f"问{i}" in out for i in range(8))
+    assert out.index("问7") < out.index("问0"), "从旧到新展示"

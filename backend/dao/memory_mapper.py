@@ -1,7 +1,7 @@
 """
 对话记忆的数据访问层：原文表 memory_record、会话摘要表 memory_digest。
 
-memory_record 是短期记忆的唯一数据源：每一轮对话写完就落在这里，Redis 只是它最近一个窗口的缓存。
+memory_record 是短期记忆的唯一存储：每一轮对话写完就落在这里，读也直接读这里。
 
 返回的都是普通 dict 和 dataclass，不是 ORM 对象：会话一关，ORM 对象就处于游离状态，
 调用方再访问属性容易踩到 DetachedInstanceError。
@@ -52,10 +52,12 @@ class MemoryMapper:
                 return False
 
     async def list_records(self, user_id: int, session_id: int, limit: int,
-                           until_id: Optional[int] = None) -> list[dict]:
+                           until_id: Optional[int] = None,
+                           after_id: Optional[int] = None) -> list[dict]:
         """
         取这个会话最近 limit 条原文，按时间从旧到新返回（摘要要按时序读）。
-        until_id 给了就只取 id <= until_id 的部分：摘要只摘短期窗口之外的记录。
+        - until_id：只取 id <= until_id 的部分。摘要只摘最新几轮之外的记录
+        - after_id：只取 id > after_id 的部分。注入 prompt 的是「要点还没覆盖到的原文」
 
         走联合索引 (user_id, session_id, id)：等值条件用掉前两列，
         ORDER BY id DESC LIMIT 直接在索引上倒序取，不需要 filesort。
@@ -64,6 +66,8 @@ class MemoryMapper:
             conds = [MemoryRecord.user_id == user_id, MemoryRecord.session_id == session_id]
             if until_id is not None:
                 conds.append(MemoryRecord.id <= until_id)
+            if after_id is not None:
+                conds.append(MemoryRecord.id > after_id)
             stmt = select(MemoryRecord).where(*conds).order_by(MemoryRecord.id.desc()).limit(limit)
             rows = (await session.execute(stmt)).scalars().all()
         return [
@@ -74,7 +78,7 @@ class MemoryMapper:
     async def id_outside_window(self, user_id: int, session_id: int, window: int) -> int:
         """
         最近 window 条之外、最新那条记录的 id；记录不足 window + 1 条时返回 0。
-        它就是摘要的上界：比它新的那些还在短期窗口里，原文已经进了 prompt，不必再摘。
+        它就是摘要的上界：比它新的那几轮永远以原文进 prompt，不必再摘。
         """
         async with self.session_factory() as session:
             stmt = (
