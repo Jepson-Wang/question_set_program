@@ -18,7 +18,7 @@ python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
 
 The code uses absolute `backend.*` imports, so `cd backend && python -m uvicorn main:app` and `python main.py` both fail with `No module named 'backend'` unless the repo root is on `PYTHONPATH` (PyCharm adds it for you; a plain shell does not). `backend/.env` is loaded by absolute path, so the working directory does not matter for config.
 
-The startup hook (`core/hooks.py`) first checks the Redis version (see "Redis 8.0+" below), then auto-creates all MySQL tables, then replays any pending memory archive. It creates tables, not the database: `CREATE DATABASE` is on you.
+The startup hook (`core/hooks.py`) first checks the Redis version (see "Redis 8.0+" below), then auto-creates all MySQL tables, then migrates any legacy Redis-only short-term memory into MySQL (`migrate_legacy`). It creates tables, not the database: `CREATE DATABASE` is on you.
 
 `docs/` (plans, specs, reviews) is gitignored and kept local only. Never commit anything under it, and do not point code comments at files in it.
 
@@ -59,7 +59,9 @@ Install dependencies: `pip install -r backend/requirements.txt`
 
 Tools and Skills are two different things here; do not mix them up.
 
-**`agents/agent/react_agent.py`** — The active graph, two nodes: `react_think` (function `react_think_node`) and `execute_tool` (function `tool_exec_node`). `react_think_node` calls the LLM, which answers with JSON `{thought, action, action_args, final_result}`; `tool_exec_node` dispatches via `await TOOL_MAP[action]._arun(**args)`. Max 5 ReAct rounds.
+**`agents/agent/react_agent.py`** — The active graph, two nodes: `react_think` (function `react_think_node`) and `execute_tool` (function `tool_exec_node`). `react_think_node` calls the LLM, which answers with JSON `{thought, action, action_args, final_result}`; `tool_exec_node` dispatches via `await TOOL_MAP[action]._arun(**args)`. Max 8 ReAct rounds.
+
+Budget, enforced in `tool_exec_node`: each tool may be called at most `DEFAULT_MAX_TOOL_CALLS` (3) times per request, per-tool overrides in `TOOL_MAX_CALLS`. Counts live in `GraphState.tool_call_counts` (initialised in `_build_state`); a blocked call is not executed and returns a `【工具预算】` observation instead. `format_tool_budget()` puts the remaining budget in the system prompt so the model can plan ahead. On the last round a still-pending tool call is turned into a final answer by `_final_answer_from_observations()` — never an empty `final_result`, and never a leak of the internal `【工具预算】`/`【工具执行】` notices (those are instructions to the model, not answers for the user).
 
 **`agents/tools/`** — Executable tools, all LangChain `BaseTool` subclasses and all async (`_arun`). The registry is `TOOLS` / `TOOL_MAP` (keyed by `tool.name`) in `agents/tools/__init__.py`; it is the single dispatch table. Eight tools: `common_tool`, `extract_tool`, `question_set_tool`, `query_memory_tool`, `user_profile_save_tool`, `user_profile_query_tool`, `user_profile_delete_tool`, `load_skill_tool`.
 
@@ -75,16 +77,18 @@ Three-tier architecture:
 
 | Tier | Storage | Contents | Lifecycle |
 |---|---|---|---|
-| Short-term | Redis LIST `stm:{user_id}:{session_id}` | Raw `{user_memory, model_memory}` pairs | 24h TTL, max 10 entries |
-| Archive | MySQL `memory_record` / `memory_digest` | Full dialogue text (append-only) + a per-session summary | Permanent |
+| Short-term | MySQL `memory_record` (source of truth) + Redis LIST `stm:v2:{user_id}:{session_id}` (cache of the last `CACHE_WINDOW` = 3) | Raw `{user_memory, model_memory}` pairs, every turn | Rows permanent (append-only); cache 24h TTL |
+| Digest | MySQL `memory_digest` | A per-session summary of the records outside the cache window | Rebuilt from raw records |
 | Long-term | MySQL `user_profile` | Grade, subject, weak_points, preferences, notes | Persistent per user |
 | Candidates | Redis HASH `profile:candidates:{user_id}` | `{value, times}` per `field.sub_key` | Per-field TTL: 1 day, +12h per repeat |
 
-**Overflow flow**: `add_memory` pushes to the Redis LIST; when the window exceeds `max_memory_size`, a single Lua `EVAL` atomically moves the oldest entries into a pending queue. A background `asyncio.Task` writes each one into `memory_record` (deduplicated by a sha1 of the raw entry, so an archive retry cannot produce a second row), then acks it out of pending. Anything left in pending is redone by `drain_pending()` on the next startup.
+**Short-term write/read** (`short_term_memory.py`): every turn is INSERTed into `memory_record` first, then the Redis window is updated — never the other way round, and on a DB failure the cache is left untouched (the cache must never hold what the DB does not). The cache update is a Lua script that only appends **if the key exists**: appending to an expired key would create a 1-entry window that readers take for a full hit. If the append fails after the DB write, the key is deleted so the next read rebuilds it. Reads: `LRANGE` hit → return; miss or Redis error → load the last `max_memory_size` rows from MySQL and refill via a Lua script that only fills **if the key is still absent**. An empty LIST does not exist in Redis, so empty always means miss. Per-session request serialisation (`session_lock`) rules out the read-stale → write → refill-stale race within one process; it is not cross-process, so with several workers only the TTL bounds that staleness. The cache window (`CACHE_WINDOW` = 3) is exactly the number of turns `_build_state` injects, so the per-request read always hits the cache; every `ShortTermMemory` instance must use it, since they share one key. A `limit` above the window (`query_memory_tool` looking further back) reads MySQL directly, capped at `MAX_READ_LIMIT` (10), and does not refill the cache.
 
-**Session digest**: every `DIGEST_EVERY` (5) newly archived records, `_refresh_digest` rebuilds the session summary by calling `session_digest_agent` — **always over the raw records, never over the previous summary**, so the text cannot drift across successive compressions. A digest failure is logged and retried on the next batch; the raw records are already durable.
+**Legacy data**: the old design kept the window only in Redis (`stm:{uid}:{sid}` + `stm:pending:*`) and lost it on TTL expiry. `migrate_legacy()` scans `stm:[0-9]*` (matches old windows, not `stm:v2:*`) and `stm:pending:*` at startup, inserts the entries with their original timestamps, then deletes the old keys. Fingerprints are the same sha1 of the raw entry the old archive used, so re-running it is a no-op.
 
-`MemoryManager.get_memory_for_planner()` returns `short_memory`, `long_memory` and `session_digest`. `_build_state` puts the digest plus the last 3 raw turns into `user_input`, and the long-term profile into the **system prompt** (`GraphState.profile_text`, formatted once per request by `format_profile`). The profile is background, not the current request — in `user_input` the model would read "函数=薄弱" as "the user is asking about functions". `weak_points` is rendered with its mastery level; `notes` is never injected and only comes back through `user_profile_query_tool`. A profile written during a request is not visible until the next request. `query_memory_tool` uses `get_latest_memories()` directly.
+**Session digest**: after each turn a background task checks whether `DIGEST_EVERY` (5) new records have accumulated **outside the cache window** (`id_outside_window` is the upper bound — the window's raw turns are already in the prompt). If so `_refresh_digest` rebuilds the session summary by calling `session_digest_agent` — **always over the raw records, never over the previous summary**, so the text cannot drift across successive compressions. At most one digest task runs per session (`_digesting`); a skipped trigger is picked up by the next turn. A digest failure is logged and retried on the next turn; the raw records are already durable.
+
+`MemoryManager.get_memory_for_planner()` returns `short_memory`, `long_memory` and `session_digest`. `_build_state` puts the digest plus the last `CACHE_WINDOW` (3) raw turns into `user_input`, and the long-term profile into the **system prompt** (`GraphState.profile_text`, formatted once per request by `format_profile`). The profile is background, not the current request — in `user_input` the model would read "函数=薄弱" as "the user is asking about functions". `weak_points` is rendered with its mastery level; `notes` is never injected and only comes back through `user_profile_query_tool`. A profile written during a request is not visible until the next request. `query_memory_tool` uses `get_latest_memories()` directly.
 
 **Profile writes** (`user_profile_save_tool`, `agents/memory/profile_candidates.py`):
 
@@ -102,6 +106,8 @@ There is **no vector store in the memory layer**. It used to refine memories wit
 
 `chat_session` / `chat_message` hold the full conversation **for display** (sidebar + history); the memory system above holds what the **model** sees and is trimmed/summarised. They are written independently: the user message is saved before the agent runs, the assistant message after `final_result`, then memory. `session_id` is generated by `POST /sessions`; `/agent/analyse*` takes the user from the token only and 404s on a session the user does not own (404, not 403, so ids cannot be enumerated).
 
+**Per-session serialisation** (`core/session_lock.py`): `/agent/analyse*` runs under a per-`session_id` lock. Two concurrent requests on one session **queue** instead of running in parallel — without it the stored order becomes "completion order" rather than "question order" (one question gets paired with the other's answer) and the two requests' context snapshots trample each other. The lock spans the whole request: write the user message → build state → run the graph → write the assistant message → write memory. Different sessions still run in parallel. The streaming endpoint cannot use `async with` — that would release the lock when the endpoint returns, before a single SSE byte is sent — so it acquires manually and returns the lock in the generator's `finally`, backed by an **async** `BackgroundTask`: Starlette runs *sync* background callables in a threadpool, and releasing an `asyncio.Lock` from a worker thread cannot wake a waiter blocked in the event loop.
+
 Gotcha: `backend/api/__init__.py` binds an `APIRouter` named `user_api`, shadowing the subpackage attribute, so `import backend.api.user_api.agent_api as x` fails. Use `from backend.api.user_api import agent_api`.
 
 ### LLM Configuration (`agents/agent/get_llm.py`)
@@ -109,6 +115,54 @@ Gotcha: `backend/api/__init__.py` binds an `APIRouter` named `user_api`, shadowi
 `get_llm(model, streaming)` returns a `ChatOpenAI` instance pointed at the DashScope OpenAI-compatible endpoint. Results are cached by argument via `@singleton_method`. Per-agent model overrides: `PLANNER_MODEL`, `EXTRACT_MODEL`, `DIGEST_MODEL` env vars.
 
 `get_embedding_model()` lives in `agents/agent/embedding.py`, deliberately **not** in `get_llm.py`: importing llama-index costs ~1.5s and 1400+ modules, and nothing on the request path needs embeddings. Only the RAG knowledge base imports it.
+
+### RAG Knowledge Base (`backend/agents/rag/`)
+
+Two stages exist so far: the domain model + stores (stage 1) and the ingest pipeline (stage 2). Retrieval (stage 3) is **not** built yet — there is no retrieval module and no `rag_references` tool; do not assume one exists.
+
+```
+backend/agents/rag/
+├── config.py            # RagSettings: dirs, thresholds, judge/generator wiring
+├── models.py            # QuestionItem / KnowledgeChunk / JudgeResult
+├── llm_json.py          # parse_json_object / parse_json_array
+├── runtime.py           # RagRuntime: process-wide assembly of the real components
+├── store/
+│   ├── embedder.py      # Embedder protocol, LlamaIndexEmbedder, dot(), l2_normalize()
+│   ├── vector_store.py  # VectorStore protocol + InMemoryVectorStore
+│   ├── llama_store.py   # LlamaIndexVectorStore over Chroma (production)
+│   └── lexical_index.py # BM25 + knowledge-point inverted index (jieba)
+└── ingest/
+    ├── loaders.py       # PDF / Word -> list[PageText]
+    ├── structurer.py    # sliding-window LLM extraction -> StructureResult
+    ├── generator.py     # seed-question generation
+    ├── judge.py         # third-party review gate
+    ├── dedup.py         # exact + near duplicate removal
+    ├── service.py       # IngestService: the single pipeline entry point
+    └── __main__.py      # CLI: python -m backend.agents.rag.ingest
+```
+
+Invariants to preserve when changing this module:
+
+- **Pipeline order** (`ingest/service.py`): exact dedup → embed → near dedup → judge → write vectors → rebuild the lexical index. Both dedup passes run *before* the judge — a duplicate question is not worth a judge call.
+- **The judge must be a different model family** from the generator (`model_family` / `ensure_third_party`): a same-family judge systematically favours its own output.
+- **The judge fails closed**: call failure, unparseable output, or a check that is not literally `true` → not passed → quarantine. A gate that is unsure must not let anything through.
+- **The judge solves the problem on its own first**, then compares against the given answer. Asking "is this answer right?" invites the model to agree with it.
+- **Quarantine lives in MySQL, not in the vector store** — it is workflow state, not retrieval data. `RagQuarantineMapper.set_status` is a conditional update (`WHERE id=? AND status='pending'`), so concurrent reviewers cannot both win.
+- **Teaching-material notes skip the judge**: they come from authoritative source text, so only exact dedup applies.
+- **The two new tables need explicit registration**: `core/hooks.py` carries `import backend.model.rag`. `Base.metadata.create_all` only knows models that have been imported, and nothing in `main.py`'s import chain pulls in the RAG models.
+- **Chroma's local store does not support concurrent writes from multiple processes.** Ingest through the background API while the service runs; after a CLI ingest, restart the service so the lexical index picks up the new questions.
+- **RAG skills are `visibility: internal`** (`rag_structuring`, `rag_judge`, `rag_seed_generation`). `list_skills()` excludes them by default, so they never appear in the ReAct agent's skill list — they are ingest prompts, not agent capabilities.
+
+Config (`RagSettings.from_env`): `RAG_DB_DIR`, `RAG_UPLOAD_DIR`, `RAG_EVAL_DIR`, `RERANK_API_URL` / `RERANK_MODEL` / `RERANK_API_KEY`, `JUDGE_API_URL` / `JUDGE_API_KEY` / `JUDGE_MODEL`, `MODEL_NAME` (the generator), `RAG_JUDGE_PASS_SCORE`. Without `JUDGE_*` the ingest gate refuses to run — `build_judge_llm` raises `JudgeConfigError`.
+
+CLI:
+
+```bash
+python -m backend.agents.rag.ingest file <file or dir>... [--grade 七年级]
+python -m backend.agents.rag.ingest generate --kp 一元一次方程 --grade 七年级 [--difficulty 中等] [-n 10]
+```
+
+Exit code 2 means the judge is misconfigured, not that the ingest failed.
 
 ## Frontend (`frontend/`)
 
@@ -125,7 +179,7 @@ Gotcha: `backend/api/__init__.py` binds an `APIRouter` named `user_api`, shadowi
 - All I/O (DB, Redis, LLM calls) is **async throughout**. Keep new code async.
 - **Adding a new tool**: create a `BaseTool` subclass with an async `_arun` in `agents/tools/`, and add an instance to `TOOLS` in `agents/tools/__init__.py`. It is then in `TOOL_MAP` automatically.
 - **Adding a new Skill**: create `agents/skills/<name>/SKILL.md` with frontmatter. No registration and no restart needed.
-- **No read-modify-write against Redis from Python.** Short-term memory and the candidate pool both do their read + write inside one Lua script; follow that pattern.
+- **No read-modify-write against Redis from Python.** The short-term cache (append-if-exists, fill-if-absent) and the candidate pool both do their check + write inside one Lua script; follow that pattern.
 - **Blocking calls** go to the dedicated pool in `core/executors.py`, never `run_in_executor(None, ...)`.
 - **Tests**: Redis tests use db 15, MySQL lock tests use `TEST_SQL_DATABASE_URL` — it must point at a dedicated test database, never the dev one. Locally a missing service skips; CI sets `REQUIRE_REDIS=1` / `REQUIRE_MYSQL=1` (Redis 8.0, MySQL 8.4) so a missing service fails instead.
 - **Memory writes always use the original user text**, not the memory-augmented `user_input`, to prevent context pollution across sessions.
