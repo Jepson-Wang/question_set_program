@@ -3,7 +3,7 @@ SkillRunner：执行 SKILL.md 中内嵌的可执行 Python 代码片段。
 
 用法：
     from backend.agents.skills.skill_runner import run_validator
-    is_valid, reason = run_validator("question_variant", result_text)
+    is_valid, reason = run_validator("question_variant_science", result_text)
 
 这里的代码片段都是用 exec 执行的：SKILL.md 和代码同仓库、同等信任，所以可以这么做，
 但任何能改 SKILL.md 的人都能在服务进程里执行任意代码，这个目录不能开放给不受信任的编辑者。

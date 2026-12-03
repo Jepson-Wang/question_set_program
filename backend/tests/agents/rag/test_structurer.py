@@ -40,7 +40,7 @@ def test_internal_skills_are_still_loadable_by_code():
 
 
 def test_public_skills_are_unaffected():
-    assert "question_variant" in [m["name"] for m in list_skills()]
+    assert "question_variant_science" in [m["name"] for m in list_skills()]
 
 
 # ---------- 滑动窗口 ----------

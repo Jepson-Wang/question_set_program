@@ -15,7 +15,7 @@ from backend.agents.agent.get_llm import get_llm
 from backend.agents.agent.scope import OUT_OF_SCOPE_REPLY, SCOPE_SUBJECTS
 from backend.agents.agent.tools import GraphState
 from backend.agents.tools import TOOLS, TOOL_MAP, get_tool_prompt
-from backend.agents.skills import get_skill_list_prompt, match_triggers
+from backend.agents.skills import get_skill_list_prompt, get_skill_meta, match_triggers
 from backend.middleware.logging import get_logger
 
 logger = get_logger(__name__)
@@ -240,7 +240,7 @@ def build_react_system_prompt(
 {get_tool_prompt()}
 
 # 可用 Skill（能力包，按需加载）
-Skill 是存放在文件中的程序化剧本，不是可执行工具。当用户诉求命中某个 Skill 的触发词时，先用 `load_skill_tool` 加载对应 Skill 的剧本，再根据剧本指引决定下一步调哪个业务工具或直接作答。
+Skill 是存放在文件中的程序化剧本，不是可执行工具。普通 Skill：用户诉求命中触发词时，先用 `load_skill_tool` 加载剧本，再根据剧本指引决定下一步调哪个业务工具或直接作答。清单里标注「由某工具加载」的出题剧本：不要加载它的正文，直接调用该工具，并把选中的剧本名填进 `skill` 参数。
 
 {get_skill_list_prompt()}
 
@@ -249,7 +249,7 @@ Skill 是存放在文件中的程序化剧本，不是可执行工具。当用�
 2. 每轮只输出一次「思考+行动」，不要模拟工具返回；真实 Observation 由系统写入 `messages`。
 3. 每次只调用一个 tool。
 4. 决策必须结合 `messages` 中前序工具的 `content`，而非只看 `user_input`。
-5. 命中 Skill 触发词时，优先用 `load_skill_tool` 加载剧本，再进入业务工具调用。
+5. 命中普通 Skill 触发词时，优先用 `load_skill_tool` 加载剧本，再进入业务工具调用；出题剧本不用加载，直接调 `question_set_tool` 并传 `skill`。
 6. 越界的问题按「服务范围」一节拒答。范围内的问题，工具和你自身的学科知识都无法解答时，`final_result` 填："我不能解答用户的问题"。
 
 # 输出格式
@@ -267,13 +267,30 @@ Skill 是存放在文件中的程序化剧本，不是可执行工具。当用�
 }}
 """
     if hint_skills:
-        names = "、".join(hint_skills)
-        prompt += (
-            f"\n# 命中提示\n"
-            f"系统检测到 `user_input` 字面命中以下 Skill 触发词：{names}。"
-            f"强烈建议本轮优先调用 `load_skill_tool` 加载对应 Skill，再决定后续动作；"
-            f"若 `messages` 中已有该 Skill 的剧本，则直接依剧本行事，无需重复加载。\n"
-        )
+        # 按 loaded_by 分组：出题剧本不能让主 Agent 去 load_skill_tool，要指向对应工具
+        normal: list[str] = []
+        by_tool: dict[str, list[str]] = {}
+        for name in hint_skills:
+            loaded_by = get_skill_meta(name)["loaded_by"]
+            if loaded_by:
+                by_tool.setdefault(loaded_by, []).append(name)
+            else:
+                normal.append(name)
+        if normal:
+            names = "、".join(normal)
+            prompt += (
+                f"\n# 命中提示\n"
+                f"系统检测到 `user_input` 字面命中以下 Skill 触发词：{names}。"
+                f"强烈建议本轮优先调用 `load_skill_tool` 加载对应 Skill，再决定后续动作；"
+                f"若 `messages` 中已有该 Skill 的剧本，则直接依剧本行事，无需重复加载。\n"
+            )
+        for tool_name, names_list in by_tool.items():
+            prompt += (
+                f"\n# 出题提示\n"
+                f"系统检测到 `user_input` 字面命中出题触发词。"
+                f"请调用 `{tool_name}`，按题目学科从 {'、'.join(names_list)} 中选一个作为 `skill` 参数；"
+                f"不要用 `load_skill_tool` 加载这些剧本。\n"
+            )
     if profile_text:
         prompt += (
             f"\n# 学生画像\n"
@@ -446,9 +463,28 @@ def _parse_react_response(content) -> dict:
     }
 
 
+def filter_hint_skills(hint_skills: list[str], counts: dict[str, int] | None) -> list[str]:
+    """
+    去掉「对应工具本次请求已经调过」的出题剧本命中。
+
+    触发词每轮都会对 user_input 重新匹配；不过滤的话，模型拿到题目之后每一轮
+    仍被催着出题，直到 3 次预算用完。普通 Skill 不受影响。
+    """
+    counts = counts or {}
+    kept: list[str] = []
+    for name in hint_skills:
+        loaded_by = get_skill_meta(name)["loaded_by"]
+        if loaded_by and counts.get(loaded_by, 0) > 0:
+            continue
+        kept.append(name)
+    return kept
+
+
 async def react_think_node(state: GraphState) -> dict:
     """LLM思考：是否调用Tool、调用哪个"""
-    hint_skills = match_triggers(state['user_input'])
+    hint_skills = filter_hint_skills(
+        match_triggers(state['user_input']), state.get('tool_call_counts')
+    )
     next_round = state['round'] + 1
     # 把预算告诉模型，让它自己规划：还剩几轮、每个工具还能调几次。
     tool_budget = format_tool_budget(state.get('tool_call_counts'), next_round)

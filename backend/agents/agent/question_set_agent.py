@@ -27,14 +27,14 @@ def build_question_set_agent(streaming: bool = False) -> CompiledStateGraph[Grap
     return agent
 
 
-def build_question_system_prompt(profile_text: str = "") -> str:
+def build_question_system_prompt(skill: str, profile_text: str = "") -> str:
     """
-    生成模型的 system prompt：出题剧本，有画像时再附上画像和它的用法。
+    生成模型的 system prompt：所选的出题剧本（skill 已由工具做过白名单校验），有画像时再附上画像和它的用法。
 
     画像放 system 而不放 HumanMessage，和 ReAct 主提示词同一个道理：它是背景，不是本次请求。
     放进 HumanMessage，模型会把「函数=薄弱」读成「要出一道函数题」，丢掉参考题的知识点。
     """
-    body = load_skill("question_variant")
+    body = load_skill(skill)
     if not profile_text:
         return body
     return body + (
@@ -65,7 +65,7 @@ async def async_question_set_tool(text: dict) -> dict:
             f"原题难度：{difficulty}"
         )
 
-        system_body = build_question_system_prompt(text.get('profile_text', ''))
+        system_body = build_question_system_prompt(text['skill'], text.get('profile_text', ''))
         llm = build_question_set_agent(streaming=False)
         response = await llm.ainvoke([
             SystemMessage(content=system_body),
@@ -73,7 +73,7 @@ async def async_question_set_tool(text: dict) -> dict:
         ])
 
         result_text = response.content
-        is_valid, reason = run_validator("question_variant", result_text)
+        is_valid, reason = run_validator(text['skill'], result_text)
         if not is_valid:
             return {'error': f"生成题目未通过校验：{reason}"}
 
