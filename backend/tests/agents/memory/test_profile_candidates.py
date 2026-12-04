@@ -5,9 +5,8 @@
 不认识 user_profile 表，所以**不测落库**：写库是 user_profile_save_tool 的活，
 那部分归 tests/agents/tools/ 下的测试管。
 
-TTL 一律用 field 级（HSETEX，Redis 8.0+）。两条写路径语义不同，都要守住：
-- 计数（重新）从 1 起：创建、值变了、脏数据，都是 EX field_ttl，窗口从这一刻重开
-- 计数 +1（同值再提）：PX 剩余时间 + ttl_extend，在剩余窗口上续命，没有上限
+TTL 一律用 field 级（HSETEX，Redis 8.0+），规则只有一条滑动窗口：
+每次提交（创建、同值再提、值变了、脏数据）都 EX field_ttl，窗口从这一刻重置，不累加。
 """
 import asyncio
 
@@ -174,69 +173,60 @@ async def test_concurrent_submits_do_not_lose_count(make_store, redis_test_clien
     assert stored[FIELD_PATH]["times"] == 3
 
 
-async def test_default_durations_are_one_day_and_twelve_hours(redis_test_client):
-    """默认窗口 1 天、每次再提及续 12 小时；改默认值要连同产品语义一起改，所以钉住"""
+async def test_default_window_is_twelve_hours(redis_test_client):
+    """默认滑动窗口 12 小时；改默认值要连同产品语义一起改，所以钉住"""
     store = ProfileCandidate(client=redis_test_client)
-    assert store.field_ttl == 86400
-    assert store.ttl_extend == 43200
+    assert store.field_ttl == 43200
 
 
 async def test_created_field_gets_full_ttl(make_store, redis_test_client):
     """新建的候选从这一刻起拿到完整的初始窗口，不多不少"""
-    store = make_store(field_ttl=100, ttl_extend=50)
+    store = make_store(field_ttl=100)
     await store.submit_one_candidate(USER_A, FIELD, SUB_KEY, "简单点a")
     ttl = (await redis_test_client.hpttl(ProfileCandidate.key(USER_A), FIELD_PATH))[0]
     assert 100_000 - 1000 < ttl <= 100_000
 
 
-async def test_same_value_update_extends_remaining_ttl(make_store, redis_test_client):
+async def test_same_value_resets_window_without_accumulating(make_store, redis_test_client):
     """
-    同值再提一次，在剩余时间上加 ttl_extend，而不是重置回初始窗口。
+    同值再提一次，窗口重置回 field_ttl：比再提之前剩的多（刷新了），又不超过 field_ttl（没累加）。
 
-    一个反复被提起的偏好应该活得更久；但续的是「剩余 + 增量」，
-    所以窗口只会随真实的再次提及增长，不会因为提及一次就被打回满额。
-
-    阈值调到 3，让两次提交都停在晋升之前，只测「计数 +1」这一条写路径本身。
+    先睡 1 秒让窗口掉下去再读 before：紧挨着第一次提交读的话 before 本来就接近满额，
+    「刷新了」和「没刷新」只差几毫秒，断言分不出来。
+    阈值调到 3，让两次提交都停在晋升之前，只测 TTL 本身。
     """
-    store = make_store(field_ttl=100, ttl_extend=50, times_to_submit=3)
+    store = make_store(field_ttl=100, times_to_submit=3)
     key = ProfileCandidate.key(USER_A)
 
     await store.submit_one_candidate(USER_A, FIELD, SUB_KEY, "简单点a")
+    await asyncio.sleep(1.0)
     # 这组命令都支持多 field，所以返回的是列表，取 [0]
     before = (await redis_test_client.hpttl(key, FIELD_PATH))[0]
-    assert before > 0
+    assert before <= 99_100
 
-    await asyncio.sleep(0.1)
     await store.submit_one_candidate(USER_A, FIELD, SUB_KEY, "简单点a")
     after = (await redis_test_client.hpttl(key, FIELD_PATH))[0]
 
-    assert after > before
-    assert before + 50_000 - 1000 <= after <= before + 50_000
+    assert after > before + 500
+    assert after <= 100_000
     assert (await store.query_candidates_by_user(USER_A))[FIELD_PATH] == {
         "value": "简单点a", "times": 2
     }
 
 
 async def test_value_change_restarts_the_window(make_store, redis_test_client):
-    """
-    值变了：计数归 1，窗口也跟着回到初始长度。
-
-    计数和窗口一起重开——新主张不该继承旧主张快过期（或被续得很长）的窗口。
-    先把窗口续到 ~150s，换值后必须回到 <= 100s，才能证明是重置而不是沿用。
-    """
-    store = make_store(field_ttl=100, ttl_extend=50, times_to_submit=10)
+    """值变了计数归 1，窗口同样重置为满额（同样先让窗口掉下去，才分得出重置和沿用）"""
+    store = make_store(field_ttl=100, times_to_submit=10)
     key = ProfileCandidate.key(USER_A)
 
     await store.submit_one_candidate(USER_A, FIELD, SUB_KEY, "简单点a")
-    await asyncio.sleep(0.1)
-    await store.submit_one_candidate(USER_A, FIELD, SUB_KEY, "简单点a")
-    extended = (await redis_test_client.hpttl(key, FIELD_PATH))[0]
-    assert extended > 100_000
+    await asyncio.sleep(1.0)
+    before = (await redis_test_client.hpttl(key, FIELD_PATH))[0]
 
     await store.submit_one_candidate(USER_A, FIELD, SUB_KEY, "难一点")
     after = (await redis_test_client.hpttl(key, FIELD_PATH))[0]
 
-    assert 90_000 < after <= 100_000
+    assert before + 500 < after <= 100_000
     assert (await store.query_candidates_by_user(USER_A))[FIELD_PATH] == {
         "value": "难一点", "times": 1
     }
@@ -247,7 +237,7 @@ async def test_corrupt_record_without_ttl_gets_a_window(make_store, redis_test_c
     手写进去的脏数据没有 TTL，不处理的话会永远留在池里。
     它被当作计数从 1 起，所以这次写入顺带补上初始窗口。
     """
-    store = make_store(field_ttl=100, ttl_extend=50)
+    store = make_store(field_ttl=100)
     key = ProfileCandidate.key(USER_A)
     await redis_test_client.hset(key, FIELD_PATH, "not json")
     assert (await redis_test_client.hpttl(key, FIELD_PATH))[0] == -1

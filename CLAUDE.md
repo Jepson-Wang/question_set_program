@@ -80,7 +80,7 @@ Three-tier architecture:
 | Short-term | MySQL `memory_record` | Raw `{user_memory, model_memory}` pairs, every turn | Permanent, append-only |
 | Digest | MySQL `memory_digest` | A per-session summary of the records outside the cache window | Rebuilt from raw records |
 | Long-term | MySQL `user_profile` | Grade, subject, weak_points, preferences, notes | Persistent per user |
-| Candidates | Redis HASH `profile:candidates:{user_id}` | `{value, times}` per `field.sub_key` | Per-field TTL: 1 day, +12h per repeat |
+| Candidates | Redis HASH `profile:candidates:{user_id}` | `{value, times}` per `field.sub_key` | Per-field sliding TTL: 12h, reset on every submit |
 
 **Short-term memory is MySQL only** (`short_term_memory.py`): every turn is INSERTed into `memory_record`, reads go straight to it (`WHERE user_id=? AND session_id=? ORDER BY id DESC LIMIT n` on the `(user_id, session_id, id)` index). There is deliberately **no Redis cache in front of it**: the read:write ratio is about 1:1 (one read and one write per request), the read is a millisecond index lookup, and a cache would add a second copy to keep consistent for no measurable gain. Do not add one back without load data showing MySQL is the bottleneck; if caching is ever needed, profile and digest (read every request, rarely written) are the candidates, not this. A write or read failure is logged and swallowed — the answer has already been sent. `get_latest_memories` (used by `query_memory_tool`) caps `limit` at `MAX_READ_LIMIT` (10).
 
