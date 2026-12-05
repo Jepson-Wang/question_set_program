@@ -3,12 +3,8 @@
 
 不用假工具：假工具的 _arun(self, query) 会让 skill 作为多余参数被静默丢掉，抓不到回归。
 """
-from types import SimpleNamespace
-
 import pytest
-from langchain_core.messages import ToolMessage
 
-from backend.agents.agent import react_agent
 from backend.agents.agent.react_agent import _final_answer_from_observations, tool_exec_node
 from backend.agents.tools import TOOL_MAP
 from backend.agents.tools import question_set_tool as qst_module
