@@ -267,6 +267,14 @@ class _MemoryTool(_RecordingTool):
         return self._result
 
 
+class _QuestionTool(_RecordingTool):
+    """出题工具：profile_text 由 state 注入"""
+
+    async def _arun(self, query: str, profile_text: str = ""):
+        self.calls.append({"query": query, "profile_text": profile_text})
+        return self._result
+
+
 @pytest.fixture
 def fake_tools(monkeypatch):
     """把 TOOL_MAP 换成可控的假工具"""
@@ -305,6 +313,25 @@ async def test_tool_exec_injects_user_id_for_profile_tool(fake_tools):
         "user_id": 7, "grade": "七年级", "subject": None,
         "weak_points": None, "preferences": None, "notes": None,
     }], "user_id 必须以 state 为准"
+
+
+async def test_tool_exec_injects_profile_for_question_tool(fake_tools):
+    """出题的生成模型看不到主 Agent 的 system prompt，画像由 state 注入，模型填的一律覆盖。"""
+    tool = fake_tools(_QuestionTool("question_set_tool"))
+
+    await react_agent.tool_exec_node(
+        _state(action="question_set_tool",
+               action_args={"query": "解方程 2x+9=5x-3", "profile_text": "模型自己编的画像"},
+               profile_text="年级：七年级 | 学科：数学", round=1)
+    )
+
+    assert tool.calls == [{"query": "解方程 2x+9=5x-3", "profile_text": "年级：七年级 | 学科：数学"}]
+
+
+async def test_question_tool_profile_stays_out_of_model_schema():
+    """画像不能出现在给模型看的参数里，否则模型会自己填、自己改"""
+    from backend.agents.tools import TOOL_MAP
+    assert "profile_text" not in TOOL_MAP["question_set_tool"].args_schema.model_fields
 
 
 async def test_tool_exec_injects_session_ids_for_memory_tool(fake_tools):

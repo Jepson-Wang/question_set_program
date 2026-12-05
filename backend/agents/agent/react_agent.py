@@ -593,6 +593,11 @@ async def tool_exec_node(state: GraphState) -> dict:
         ):
             args['user_id'] = state['user_id']
 
+        # 出题的生成模型看不到主 Agent 的 system prompt，画像要显式传过去。
+        # 由这里注入而不是让模型转述：转述会漏、会改写，也就成了模型可控的输入。
+        if func_name == "question_set_tool":
+            args['profile_text'] = state.get('profile_text', '')
+
         accepted, required = _tool_accepted_params(tool)
 
         # 模型多传的参数：丢掉，不报错。LangChain 走 args_schema 校验时也是这个行为
