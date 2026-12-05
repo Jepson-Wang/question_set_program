@@ -809,19 +809,6 @@ async def test_tool_exception_still_consumes_budget(fake_tools):
 
 # ---------- 十一、真实图上的典型业务路径 ----------
 
-class _FakeSkillTool:
-    """假的 load_skill_tool"""
-
-    name = "load_skill_tool"
-
-    def __init__(self):
-        self.calls = 0
-
-    async def _arun(self, name: str):
-        self.calls += 1
-        return "# 出题剧本：1. 调用 question_set_tool 生成题目"
-
-
 class _ScriptedLLM:
     """按脚本依次给出动作，模拟一条确定的对话路径"""
 
@@ -842,20 +829,17 @@ class _ScriptedLLM:
 
 async def test_real_graph_business_path_completes(fake_tools, monkeypatch):
     """
-    真实图跑一条典型业务路径：加载剧本 → 出题 → 作答。
+    真实图跑一条典型业务路径：直接带 skill 出题 → 作答。
 
     确认 8 轮 / 每工具 3 次的预算不会把正常流程掐断，
     也不会让最后一轮拿不到答案。
     """
-    skill = fake_tools(_FakeSkillTool())
     qst = fake_tools(_CountingQST())
     # get_llm 每轮都会被调用一次，所以脚本对象要复用同一个，
     # 否则每轮都从头开始，路径就不是设计的那条了。
     llm = _ScriptedLLM([
-        '{"thought":"先加载剧本","action":"load_skill_tool",'
-        '"action_args":{"name":"question_variant"},"final_result":""}',
         '{"thought":"出题","action":"question_set_tool",'
-        '"action_args":{"query":"解方程"},"final_result":""}',
+        '"action_args":{"query":"解方程","skill":"question_variant_science"},"final_result":""}',
         '{"thought":"够了","action":"","action_args":{},"final_result":"题目如下"}',
     ])
     monkeypatch.setattr(react_agent, "get_llm", lambda *a, **kw: llm)
@@ -866,13 +850,9 @@ async def test_real_graph_business_path_completes(fake_tools, monkeypatch):
     )
 
     assert result["final_result"] == "题目如下"
-    assert skill.calls == 1
     assert qst.calls == 1
-    assert result["tool_call_counts"] == {
-        "load_skill_tool": 1,
-        "question_set_tool": 1,
-    }
-    assert result["round"] == 3
+    assert result["tool_call_counts"] == {"question_set_tool": 1}
+    assert result["round"] == 2
 
 
 async def test_real_graph_never_leaks_internal_notice_to_user(fake_tools, monkeypatch):

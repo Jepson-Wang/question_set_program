@@ -107,5 +107,5 @@ def test_skill_without_vocab_returns_empty_and_warns(caplog):
     空词表会被调用方当成「不做限制」——这是有意的降级，但不能悄无声息，
     否则词表写坏了没人知道
     """
-    assert skill_runner.load_vocab("question_variant") == {}
-    assert "question_variant" in caplog.text
+    assert skill_runner.load_vocab("session_digest") == {}
+    assert "session_digest" in caplog.text
