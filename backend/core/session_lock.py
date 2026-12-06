@@ -23,9 +23,9 @@ class SessionLockHandle:
     一次加锁的凭证。
 
     为什么不直接把 asyncio.Lock 返回给调用方：release 得能分清
-    「这次 acquire 对应的那一次 release」。流式路径有两条释放路径
-    （生成器 finally + BackgroundTask 兜底），谁先谁后都不确定，
-    重复释放必须没有副作用。
+    「这次 acquire 对应的那一次 release」。流式路径有多个释放点
+    （写用户消息失败、生成器 finally、响应 __call__ 的 finally），
+    可能触发不止一个，谁先谁后都不确定，重复释放必须没有副作用。
     """
 
     session_id: int
